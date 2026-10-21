@@ -118,8 +118,29 @@ oncpu_profile(ctx)                 ← 整个 eBPF Perf Event 入口
 采集进程、线程、CPU、时间等信息
     ↓
 extended_interpreter_unwind()
+    │
+    ├─ 查询 Python 配置
+    │    └─ pre_python_unwind()
+    │         ├─ 获取 PyThreadState
+    │         ├─ 获取当前 Python Frame
+    │         └─ Tail Call → python_unwind
+    │
+    ├─ 查询 Lua/LuaJIT 配置
+    │    ├─ 从 uprobe 缓存获取 lua_State*
+    │    ├─ 必要时从寄存器恢复 lua_State*
+    │    └─ Tail Call → lua_unwind
+    │
+    ├─ 查询 PHP 配置
+    │    ├─ 获取 execute_data
+    │    ├─ 保存用户态寄存器
+    │    └─ Tail Call → DWARF → php_unwind
+    │
+    └─ 查询 V8/Node.js 配置
+         ├─ 保存用户态寄存器
+         └─ Tail Call → DWARF/V8 unwind
+   上面没有命中 Python/Lua/PHP/V8
     ↓
-查询 process_shard_list_table
+查询 process_shard_list_table（eBPF Hash Map 某个进程已经加载了哪些 DWARF/CFI 栈展开数据分片，Key = tgid，Value = process_shard_list_t 这个结构里面有个 shard_info_t entries[1024] 成员， 一个entry是 shard_info_t 保存 entry id, start, end, offset, pc_min, pc_max 看 ①）
     ├─ 有 DWARF 展开表
     │    ↓
     │  get_usermode_regs()
@@ -137,7 +158,468 @@ extended_interpreter_unwind()
        collect_stack_and_send_output()
          ↓
        bpf_get_stackid() / 普通 FP 栈
+
+备注：
+
+① 
+PID
+└── process_shard_list
+    ├── shard_info 1
+    │   ├── 覆盖 PC 范围 [pc_min, pc_max)
+    │   └── id → unwind_entry_shard_table[id]
+    │       ├── unwind_entry 1
+    │       ├── unwind_entry 2
+    │       └── ...
+    └── shard_info 2
+字段含义：
+- shard_info.id：用于查询 unwind_entry_shard_table 的 key。
+- pc_min/pc_max：该分片覆盖的机器码地址范围。
+- entry_start/entry_end：分片中有效的 CFI 条目范围。
+- unwind_entry.pc：某条回溯规则开始生效的 PC，不是方法 ID。
+
 ```
+例如 Java 进程包含：
+Java JIT CodeCache       非 Native ELF 区域
+libjvm.so                Native ELF
+libc.so                  Native ELF
+应用依赖的其他 SO         Native ELF
+
+因为 libjvm.so、libc.so 有 CFI 数据，所以 Java 进程也会存在于 process_shard_list_table，因此会进入 PROGPE(dwarf_unwind)。
+
+真正的逐帧判断
+
+进入 dwarf_unwind() 后，才针对每一层的 regs->ip 查找分片：
+
+```
+__u32 shard_index =
+    find_shard(
+        shard_list->entries,
+        0,
+        shard_list->len,
+        regs->ip
+    );
+```
+
+找到分片后，再查具体的 CFI entry：
+
+```
+shard = unwind_entry_shard_table__lookup(&info->id);
+
+index = find_unwind_entry(
+    shard->entries,
+    shard_info->entry_start,
+    shard_info->entry_end,
+    regs->ip - shard_info->offset
+);
+```
+```
+当前 PC
+    ↓
+能找到 shard 和 UnwindEntry？
+    ├─ 能
+    │   ├─ 标准 FP 帧 → 优先 FP step
+    │   └─ 非标准帧   → 使用 DWARF CFI
+    │
+    └─ 不能
+        ↓
+      认为该 PC 没有可用的 DWARF CFI
+        ↓
+      尝试 FP fallback
+```
+`FP fallback` 的核心就是：
+
+> 把当前 `BP/FP` 指向的栈帧记录读出来，从中取得“上一层 BP”和“返回地址”，构造下一层寄存器状态。
+
+代码入口：
+
+```c
+if (ue == NULL || ue->cfa_type == CFA_TYPE_NO_ENTRY) {
+    if (!allow_fp_fallback || fp_unwind_step(regs) != 0)
+        goto finish;
+
+    continue;
+}
+```
+
+即当前 PC 没有 CFI 时：
+
+```text
+当前 PC
+  ↓
+没有 DWARF entry
+  ↓
+fp_unwind_step(regs)
+  ↓
+成功：更新 IP/SP/BP，进入下一轮
+失败：停止回溯
+```
+
+### 1. 标准 FP 栈帧长什么样
+
+以 x86_64 为例，函数通常执行：
+
+```asm
+push %rbp
+mov  %rsp, %rbp
+```
+
+形成的栈帧：
+
+```text
+低地址
+                  当前 SP
+                    ↓
+          ┌──────────────────┐
+          │ 当前函数局部变量   │
+          ├──────────────────┤
+BP + 0 →  │ 上一层 BP         │  saved BP
+          ├──────────────────┤
+BP + 8 →  │ 返回地址           │  return address
+          ├──────────────────┤
+BP + 16 → │ 调用者 SP         │  caller SP
+          └──────────────────┘
+高地址
+```
+
+所以只要知道当前 `BP`，就能读取：
+
+```c
+previous_bp   = *(uint64_t *)(BP + 0);
+return_address = *(uint64_t *)(BP + 8);
+```
+
+### 2. `fp_unwind_step()` 实现
+
+```c
+static inline __attribute__((always_inline))
+int fp_unwind_step(regs_t *regs)
+{
+    __u64 bp = regs->bp;
+
+#if defined(__aarch64__)
+    const __u64 alignment = 16;
+#else
+    const __u64 alignment = sizeof(__u64);
+#endif
+
+    if (bp == 0 ||
+        (bp & (alignment - 1)) ||
+        bp < regs->sp ||
+        bp - regs->sp > FP_UNWIND_MAX_DISTANCE)
+        return -1;
+
+    __u64 frame[2] = {};
+
+    if (bpf_probe_read_user(
+            frame, sizeof(frame), (void *)bp) != 0)
+        return -1;
+
+    __u64 next_bp = frame[0];
+    __u64 next_ip = frame[1];
+
+    if (next_ip == 0)
+        return -1;
+
+    regs->ip = next_ip;
+    regs->sp = bp + 2 * sizeof(__u64);
+    regs->bp = next_bp;
+
+#if defined(__aarch64__)
+    regs->lr = 0;
+#endif
+
+    return 0;
+}
+```
+
+### 3. 第一步：验证当前 BP
+
+```c
+__u64 bp = regs->bp;
+```
+
+然后检查。
+
+#### BP 不能是 0
+
+```c
+bp == 0
+```
+
+`BP == 0` 通常表示：
+
+- 已经到达栈底；
+- 没有有效 FP 链；
+- 当前寄存器值不可用。
+
+#### BP 必须正确对齐
+
+x86_64：
+
+```text
+BP % 8 == 0
+```
+
+AArch64：
+
+```text
+BP % 16 == 0
+```
+
+代码：
+
+```c
+bp & (alignment - 1)
+```
+
+非零表示未对齐。
+
+#### BP 不能低于 SP
+
+```c
+bp < regs->sp
+```
+
+用户栈通常从高地址向低地址增长。当前函数的局部变量在 `SP` 和 `BP` 之间，所以通常要求：
+
+```text
+SP <= BP
+```
+
+#### BP 与 SP 不能距离太远
+
+```c
+bp - regs->sp > 1 MiB
+```
+
+限制为：
+
+```c
+#define FP_UNWIND_MAX_DISTANCE (1ULL << 20)
+```
+
+避免错误 BP 指向远离当前栈的位置。
+
+### 4. 第二步：读取 FP record
+
+```c
+__u64 frame[2] = {};
+
+bpf_probe_read_user(
+    frame,
+    sizeof(frame),
+    (void *)bp
+);
+```
+
+一次读取 16 字节：
+
+```text
+frame[0] = *(BP + 0) = previous BP
+frame[1] = *(BP + 8) = return address
+```
+
+对应：
+
+```text
+BP
+ ↓
+┌──────────────────┐
+│ frame[0]          │ → next_bp
+├──────────────────┤
+│ frame[1]          │ → next_ip
+└──────────────────┘
+```
+
+必须使用 `bpf_probe_read_user()`，因为这里读取的是目标进程用户态栈内存，eBPF 不能直接解引用用户地址。
+
+读取失败立即返回：
+
+```c
+return -1;
+```
+
+并且不会修改原寄存器。
+
+### 5. 第三步：验证返回地址
+
+```c
+if (next_ip == 0)
+    return -1;
+```
+
+返回地址为 0，通常表示：
+
+- 已到栈底；
+- FP 链损坏；
+- 当前 BP 并不是真正的帧指针。
+
+这里暂时不验证 `next_bp`，因为下一层可能是省略 FP 的 Native 函数，下一轮可以通过 DWARF 使用 SP 回溯，不一定需要 `next_bp`。
+
+### 6. 第四步：构造调用者寄存器
+
+```c
+regs->ip = next_ip;
+regs->sp = bp + 16;
+regs->bp = next_bp;
+```
+
+含义如下。
+
+#### 调用者 IP
+
+```text
+caller IP = 当前帧保存的返回地址
+```
+
+```c
+regs->ip = frame[1];
+```
+
+#### 调用者 SP
+
+当前 FP record 占 16 字节：
+
+```text
+8 字节 previous BP
+8 字节 return address
+```
+
+所以：
+
+```c
+regs->sp = bp + 16;
+```
+
+#### 调用者 BP
+
+```c
+regs->bp = frame[0];
+```
+
+得到上一层 FP。
+
+### 7. 具体数值示例
+
+回溯前：
+
+```text
+regs.ip = 0x7f001100
+regs.sp = 0x7fff1000
+regs.bp = 0x7fff1080
+```
+
+目标进程栈内存：
+
+```text
+地址 0x7fff1080 = 0x7fff10c0  ← previous BP
+地址 0x7fff1088 = 0x7f002200  ← return address
+```
+
+执行：
+
+```c
+frame[0] = 0x7fff10c0;
+frame[1] = 0x7f002200;
+```
+
+更新后：
+
+```text
+regs.ip = 0x7f002200
+regs.sp = 0x7fff1090
+regs.bp = 0x7fff10c0
+```
+
+其中：
+
+```text
+0x7fff1090 = 0x7fff1080 + 16
+```
+
+下一次循环开始时：
+
+```c
+add_frame(&state->stack, regs->ip);
+```
+
+把 `0x7f002200` 记录为下一层 PC，然后重新判断：
+
+```text
+0x7f002200 有 CFI？
+    ├─ 有：DWARF 回溯
+    └─ 没有：再次 FP fallback
+```
+
+### 8. 完整的逐帧过程
+
+```text
+当前 JIT PC = 0x7f001100
+没有 CFI
+    ↓
+读取 [BP] 和 [BP+8]
+    ↓
+得到 Native PC = 0x7f002200
+    ↓
+下一轮发现 Native PC 有 CFI
+    ↓
+用 DWARF 恢复调用者
+    ↓
+得到 JIT PC = 0x7f003300
+    ↓
+下一轮没有 CFI
+    ↓
+再次读取 FP record
+```
+
+这样就在一条栈中交替执行：
+
+```text
+JIT  → FP
+Native → DWARF
+JIT  → FP
+Native → DWARF
+```
+
+### 9. AArch64 的区别
+
+AArch64 标准帧通常保存：
+
+```text
+[FP + 0] = 上一层 X29/FP
+[FP + 8] = 保存的 X30/LR
+```
+
+所以同样可以读取两个 64 位字段。
+
+区别是：
+
+- FP 要求 16 字节对齐；
+- FP step 后清空 `regs->lr`：
+
+```c
+regs->lr = 0;
+```
+
+防止下一层错误复用当前帧的 LR，造成重复返回地址。
+
+### 10. 必要条件
+
+Java JIT 没有 CFI 时，FP fallback 要求 JVM 使用真正的 FP 链：
+
+```text
+-XX:+PreserveFramePointer
+```
+
+如果没有开启该参数，`BP` 可能是：
+
+- 普通通用寄存器值；
+- 更早调用者遗留的 BP；
+- 看起来合法但会跳帧的地址。
+
+现有的对齐、范围和可读性检查只能降低错误概率，不能证明当前 JIT 方法一定保存了 FP。因此 Java 混合回溯仍然依赖 `-XX:+PreserveFramePointer`。
+
+
 ## 4. `perf_profiler.bpf.c` 详细修改
 
 核心代码位于
