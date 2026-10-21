@@ -1,4 +1,130 @@
-# Java DWARF/FP 混合栈回溯设计与实现
+
+下面这张图展示了完整的两级查找：
+
+```mermaid
+flowchart TD
+    START(["当前寄存器<br/>regs.ip = 绝对 PC"])
+
+    PID["根据 TGID 查询<br/>process_shard_list_table"]
+    HAS_LIST{"找到该进程的<br/>shard_list？"}
+
+    START --> PID --> HAS_LIST
+    HAS_LIST -->|"否"| FP["没有 DWARF CFI<br/>尝试 FP 回溯"]
+    HAS_LIST -->|"是"| FS
+
+    subgraph SHARD["第一级：PC 查找 shard"]
+        FS["find_shard(entries, 0, len, PC)"]
+        KEY["比较 shard 绝对起始地址<br/>offset + pc_min ≤ PC"]
+        RIGHT["记录当前候选 found = mid<br/>继续向右查找"]
+        LEFT["起始地址大于 PC<br/>继续向左查找"]
+        CANDIDATE["得到最右侧候选 shard_index"]
+        RANGE{"范围验证<br/>offset + pc_min ≤ PC<br/>且 PC ＜ offset + pc_max"}
+
+        FS --> KEY
+        KEY -->|"成立"| RIGHT --> CANDIDATE
+        KEY -->|"不成立"| LEFT --> CANDIDATE
+        CANDIDATE --> RANGE
+    end
+
+    RANGE -->|"不成立：PC 位于 shard 空洞"| FP
+    RANGE -->|"成立"| LOAD
+
+    LOAD["通过 shard_info.id 查询<br/>unwind_entry_shard_table[id]"]
+    HAS_SHARD{"找到 entry shard？"}
+
+    LOAD --> HAS_SHARD
+    HAS_SHARD -->|"否"| FP
+    HAS_SHARD -->|"是"| RELPC
+
+    subgraph ENTRY["第二级：在 shard 内查找 CFI entry"]
+        RELPC["计算模块内相对 PC<br/>relative_pc = PC - shard.offset"]
+        FE["find_unwind_entry(entries,<br/>entry_start, entry_end, relative_pc)"]
+        EKEY["比较 entry.pc ≤ relative_pc"]
+        ERIGHT["记录当前候选 entry<br/>继续向右查找"]
+        ELEFT["entry.pc 大于 relative_pc<br/>继续向左查找"]
+        RESULT["得到最右侧 CFI entry"]
+
+        RELPC --> FE --> EKEY
+        EKEY -->|"成立"| ERIGHT --> RESULT
+        EKEY -->|"不成立"| ELEFT --> RESULT
+    end
+
+    RESULT --> VALID{"找到 entry 且<br/>cfa_type 不是 NO_ENTRY？"}
+
+    VALID -->|"否"| FP
+    VALID -->|"是"| STANDARD{"CFI 是否描述<br/>标准 FP 帧？"}
+
+    STANDARD -->|"是"| FPFAST["优先 fp_unwind_step"]
+    FPFAST -->|"成功"| NEXT["恢复 caller IP/SP/BP"]
+    FPFAST -->|"失败"| DWARF
+
+    STANDARD -->|"否"| DWARF["按照 CFI 计算 CFA<br/>恢复 caller IP/SP/BP"]
+    DWARF -->|"成功"| NEXT
+    DWARF -->|"失败"| STOP(["停止回溯"])
+
+    FP -->|"成功"| NEXT
+    FP -->|"失败"| STOP
+
+    NEXT --> LOOP{"还有栈深度<br/>且 caller IP ≠ 0？"}
+    LOOP -->|"是"| START
+    LOOP -->|"否"| STOP
+```
+
+具体地址示例：
+
+```text
+模块装载偏移 offset = 0x7f0000000000
+当前绝对 PC          = 0x7f0000001358
+
+relative_pc = PC - offset
+            = 0x1358
+```
+
+第一级找到 shard：
+
+```text
+shard-0: [0x0000, 0x1000)
+shard-1: [0x1000, 0x2000)  ← 命中
+shard-2: [0x3000, 0x4000)
+```
+
+第二级在 `shard-1` 中查找：
+
+```text
+entry[0].pc = 0x1000
+entry[1].pc = 0x1120
+entry[2].pc = 0x1300  ← 最后一个 ≤ 0x1358 的 entry
+entry[3].pc = 0x1400
+```
+
+所以 `relative_pc = 0x1358` 使用 `entry[2]` 的 CFI 规则：
+
+```text
+entry[2] 生效范围约为：
+
+[0x1300, 0x1400)
+```
+
+最终执行的可能是：
+
+```text
+CFA = SP + 32
+caller IP = *(CFA - 8)
+caller BP = *(CFA - 16)
+caller SP = CFA
+```
+
+关键点是：
+
+```text
+绝对 PC
+  → 查 shard：使用 offset + pc_min/pc_max
+  → 转成 relative_pc = PC - offset
+  → 查 CFI entry：使用 entry.pc
+  → 根据 entry 恢复调用者寄存器
+```
+
+`CFI entry` 表示某个 PC 范围内的栈恢复规则，不是方法或汇编函数的唯一标识。
 
 ## 1. 文档概要
 
