@@ -102,7 +102,42 @@ flowchart TD
     G -->|"失败"| Z
     H --> A
 ```
-
+```
+用户态创建 PERF_COUNT_SW_CPU_CLOCK 事件
+    ↓
+program__attach_perf_event()
+    ↓
+bpf_attach_perf_event()
+    ↓
+perf_event_open()
+    ↓
+CPU 时钟采样触发
+    ↓
+oncpu_profile(ctx)                 ← 整个 eBPF Perf Event 入口
+    ↓
+采集进程、线程、CPU、时间等信息
+    ↓
+extended_interpreter_unwind()
+    ↓
+查询 process_shard_list_table
+    ├─ 有 DWARF 展开表
+    │    ↓
+    │  get_usermode_regs()
+    │    ↓
+    │  Tail Call: PROG_DWARF_UNWIND_PE_IDX
+    │    ↓
+    │  PROGPE(dwarf_unwind)        ← 第二阶段入口
+    │    ↓
+    │  dwarf_unwind()
+    │    ↓
+    │  DWARF / FP 混合回溯
+    │
+    └─ 没有 DWARF 展开表
+         ↓
+       collect_stack_and_send_output()
+         ↓
+       bpf_get_stackid() / 普通 FP 栈
+```
 ## 4. `perf_profiler.bpf.c` 详细修改
 
 核心代码位于
